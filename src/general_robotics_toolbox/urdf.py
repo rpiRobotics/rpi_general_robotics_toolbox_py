@@ -123,16 +123,20 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     i = 0
     
     R=np.identity(3)
+    # Position of the current URDF link frame relative to the origin of the current rox link (the previous moving
+    # joint, or the base), in base frame orientation. Links joined by fixed joints are merged into one rox link.
+    p_link = np.zeros((3,))
     
     for c in chain:
         j = urdf_robot.joint_map[c]
+        # Add the parent link inertia before applying the joint origin, while R and p_link are the parent link frame
+        M[i] = _append_inertia(M[i], _convert_inertial(urdf_robot.link_map[j.parent].inertial,R,p_link))
         if j.origin is not None:
             if j.origin.xyz is not None:
                 P[:,i] += np.matmul(R,j.origin.xyz)
+                p_link = p_link + np.matmul(R,j.origin.xyz)
             if j.origin.rpy is not None:
                 R = np.matmul(R,_rpy_to_rot(j.origin.rpy))
-        if urdf_robot.link_map[j.child].inertial is not None:
-            M[i] = _append_inertia(M[i], _convert_inertial(urdf_robot.link_map[j.parent].inertial,R))
         if j.joint_type == 'fixed':
             pass            
         elif j.joint_type == 'revolute' or j.joint_type == 'prismatic':            
@@ -144,11 +148,12 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
                 joint_vel_limit[i] = j.limit.velocity
                 joint_effort_limit[i] = j.limit.effort
             joint_names[i] = j.name
-            i += 1            
+            i += 1
+            p_link = np.zeros((3,))
         else:        
             assert False, "Only revolute, prismatic, fixed, and floating joints supported"
     
-    M[-1] = _append_inertia(M[-1],_convert_inertial(urdf_robot.link_map[j.child].inertial,R))
+    M[-1] = _append_inertia(M[-1],_convert_inertial(urdf_robot.link_map[j.child].inertial,R,p_link))
 
     if None in joint_lower_limit or None in joint_upper_limit:
         joint_lower_limit = None
@@ -162,7 +167,7 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     else:
         joint_vel_limit = np.array(joint_vel_limit)
         
-    if np.allclose(np.zeros((3,3)), R, atol=1e-5):
+    if np.allclose(np.eye(3), R, atol=1e-5):
         R_tool = None
         p_tool = None
     else:
@@ -183,7 +188,12 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     
     return robot
 
-def _convert_inertial(urdf_inertial, R):
+def _convert_inertial(urdf_inertial, R, p_link):
+    """
+    Convert a URDF inertial to a 6 x 6 spatial inertia matrix about the rox link origin, in base frame orientation
+    at the zero configuration (the same frame as H and P). R and p_link are the orientation and position of the
+    URDF link frame in that frame.
+    """
     if urdf_inertial is None:
         return None
 
@@ -204,12 +214,15 @@ def _convert_inertial(urdf_inertial, R):
     I = np.zeros((3,3))
     if (urdf_inertial.inertia is not None):
         inr = urdf_inertial.inertia
-        I = np.matrix([[inr.ixx, inr.ixy, inr.ixz],
+        I = np.array([[inr.ixx, inr.ixy, inr.ixz],
                       [inr.ixy, inr.iyy, inr.iyz],
                       [inr.ixz, inr.iyz, inr.izz]])
 
-    # Rotate inertia matrix
-    I = np.matmul(np.matmul(R_com,I),R_com.transpose())
+    # Rotate inertia matrix from the inertial frame to base orientation
+    R_I = np.matmul(R, R_com)
+    I = np.matmul(np.matmul(R_I,I),R_I.transpose())
+    # Center of mass relative to the rox link origin
+    p_com = np.matmul(R, p_com) + p_link
     # Translate inertia matrix (parallel axis theorem)
     I += m * np.inner(p_com,p_com) * np.eye(3) - m * np.outer(p_com,p_com)
 

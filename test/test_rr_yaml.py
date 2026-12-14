@@ -90,3 +90,41 @@ def test_robotinfo_toolinfo_yaml_loader_sawyer():
 
         robot = rr_rox.load_robot_and_tool_info_yaml_to_robot(f_robot, f_tool)
         _assert_sawyer_robot(robot)
+
+
+def _two_chain_robot_info():
+    identity_pose = {"orientation": {"w": 1, "x": 0, "y": 0, "z": 0}, "position": {"x": 0, "y": 0, "z": 0}}
+
+    def chain(joint_numbers):
+        return {"joint_numbers": joint_numbers, "H": [{"x": 0, "y": 0, "z": 1}] * len(joint_numbers),
+                "P": [{"x": 0, "y": 0, "z": 0.1}] * (len(joint_numbers) + 1),
+                "flange_identifier": None, "flange_pose": identity_pose}
+
+    def joint(name, joint_type, limit):
+        return {"joint_type": joint_type, "joint_identifier": name,
+                "joint_limits": {"lower": -limit, "upper": limit, "velocity": limit, "acceleration": limit}}
+
+    return {"chains": [chain([0, 1]), chain([2, 3])],
+            "joint_info": [joint("left_j0", "revolute", 1.0), joint("left_j1", "revolute", 1.5),
+                           joint("right_j0", "prismatic", 2.0), joint("right_j1", "revolute", 2.5)]}
+
+
+def test_robotinfo_yaml_loader_second_chain():
+    # Each chain must use the joint_info entries named by its joint_numbers
+    robot = rr_rox.load_robot_info_yaml_to_robot(_two_chain_robot_info(), 1)
+    assert robot.joint_names == ["right_j0", "right_j1"]
+    assert list(robot.joint_type) == [1, 0]
+    nptest.assert_allclose(robot.joint_upper_limit, [2.0, 2.5])
+
+    robot = rr_rox.load_robot_info_yaml_to_robot(_two_chain_robot_info(), 0)
+    assert robot.joint_names == ["left_j0", "left_j1"]
+    nptest.assert_allclose(robot.joint_upper_limit, [1.0, 1.5])
+
+
+def test_robotinfo_yaml_loader_joint_number_out_of_bounds():
+    robot_info = _two_chain_robot_info()
+    robot_info["chains"][0]["joint_numbers"] = [4]
+    robot_info["chains"][0]["H"] = robot_info["chains"][0]["H"][:1]
+    robot_info["chains"][0]["P"] = robot_info["chains"][0]["P"][:2]
+    with pytest.raises(ValueError):
+        rr_rox.load_robot_info_yaml_to_robot(robot_info, 0)

@@ -70,3 +70,82 @@ def _assert_right_robot(robot):
     np.testing.assert_allclose(robot.R_tool, np.array([[1,0,0],[0,0,1],[0,-1,0]]), atol=1e-4)
     np.testing.assert_allclose(robot.p_tool, np.zeros((3,)), atol=1e-4)
     
+
+_inertia_urdf = """<?xml version="1.0"?>
+<robot name="inertia_test">
+  <link name="base_link"/>
+  <link name="link_1">
+    <inertial>
+      <origin xyz="0.1 0 0" rpy="0 0 0"/>
+      <mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.02" iyz="0" izz="0.03"/>
+    </inertial>
+  </link>
+  <link name="link_1a">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+  </link>
+  <link name="link_2">
+    <inertial>
+      <origin xyz="0 0 0.2" rpy="0 0 0"/>
+      <mass value="3.0"/>
+      <inertia ixx="0.04" ixy="0" ixz="0" iyy="0.05" iyz="0" izz="0.06"/>
+    </inertial>
+  </link>
+  <joint name="joint_1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link_1"/>
+    <origin xyz="0 0 0.5" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1" upper="1" velocity="1" effort="1"/>
+  </joint>
+  <joint name="link_1a_joint" type="fixed">
+    <parent link="link_1"/>
+    <child link="link_1a"/>
+    <origin xyz="0.3 0 0" rpy="0 0 0"/>
+  </joint>
+  <joint name="joint_2" type="revolute">
+    <parent link="link_1a"/>
+    <child link="link_2"/>
+    <origin xyz="0.2 0 0" rpy="1.5707963267948966 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1" upper="1" velocity="1" effort="1"/>
+  </joint>
+</robot>
+"""
+
+def _expected_M(m, I, p):
+    I = np.array(I) + m*(np.dot(p,p)*np.eye(3) - np.outer(p,p))
+    return np.block([[I, m*rox.hat(p)], [-m*rox.hat(p), m*np.eye(3)]])
+
+def test_urdf_inertia():
+    from urdf_parser_py.urdf import URDF
+    urdf_robot = URDF.from_xml_string(_inertia_urdf)
+    # The base link has no inertia, so give it one to get a full M list
+    urdf_robot.link_map["base_link"].inertial = urdf_robot.link_map["link_1a"].inertial
+    robot = urdf._robot_from_urdf_robot(urdf_robot)
+
+    np.testing.assert_allclose(robot.H, [[0, 0], [0, -1], [1, 0]], atol=1e-12)
+    np.testing.assert_allclose(robot.P, [[0, 0.5, 0], [0, 0, 0], [0.5, 0, 0]], atol=1e-12)
+    assert len(robot.M) == 3
+    # Base link inertia, about the base origin
+    np.testing.assert_allclose(robot.M[0], _expected_M(1.0, np.eye(3)*0.001, np.zeros(3)), atol=1e-12)
+    # link_1 and link_1a are merged through the fixed joint, about the joint_1 origin
+    np.testing.assert_allclose(robot.M[1], _expected_M(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0])
+                               + _expected_M(1.0, np.eye(3)*0.001, [0.3, 0, 0]), atol=1e-12)
+    # link_2 is rotated 90 degrees about x: its z axis is the base -y axis
+    np.testing.assert_allclose(robot.M[2], _expected_M(3.0, np.diag([0.04, 0.06, 0.05]), [0, -0.2, 0]), atol=1e-12)
+
+def test_urdf_no_tool_rotation():
+    # Without a rotation at the end of the chain there is no tool transform
+    robot = urdf.robot_from_xml_string(_inertia_urdf.replace('rpy="1.5707963267948966 0 0"', 'rpy="0 0 0"'))
+    assert robot.R_tool is None
+    assert robot.p_tool is None
+
+def test_urdf_tool_rotation():
+    robot = urdf.robot_from_xml_string(_inertia_urdf)
+    np.testing.assert_allclose(robot.R_tool, rox.rot([1, 0, 0], np.pi/2), atol=1e-12)
+    np.testing.assert_allclose(robot.p_tool, np.zeros(3))
