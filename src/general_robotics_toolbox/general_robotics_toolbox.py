@@ -322,7 +322,9 @@ def slerp(q0, q1, t):
     if (np.dot(q0,q1) < 0):
         q0 = -q0
     
-    theta = np.arccos(np.dot(q0,q1))
+    # Rounding can make the dot product of nearly equal unit quaternions slightly larger than 1, and arccos of that
+    # is NaN
+    theta = np.arccos(np.clip(np.dot(q0,q1), -1.0, 1.0))
     
     if (np.abs(theta) < 1e-6):
         return q0

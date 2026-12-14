@@ -216,6 +216,16 @@ def test_slerp():
                        [-0.71076104,  0.57683297,  0.40259467], 0.25945178, 0.72)
     _test_slerp_params([0,0,1],0,[0,0,1],1e-7,0.5)
     _test_slerp_params([0,0,1],1.82,[1,0,0],18.7,0.76)
+
+def test_slerp_equal_quaternions():
+    # The dot product of a unit quaternion with itself can round to slightly more than 1
+    rng = np.random.default_rng(0)
+    for _ in range(1000):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        q_t = rox.slerp(q, q.copy(), 0.5)
+        assert not np.any(np.isnan(q_t))
+        np.testing.assert_allclose(np.abs(np.dot(q_t, q)), 1.0)
     
 
 

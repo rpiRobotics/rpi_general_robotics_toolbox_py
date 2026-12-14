@@ -9,24 +9,33 @@ on:
 
 jobs:
   main:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.config.os }}
     strategy:
       fail-fast: false
       matrix:
         config:
+          # setup-python has no 3.8 build for newer Ubuntu
           - python_version: "3.8"
+            os: ubuntu-24.04
             tesseract_robotics: false
+          # setup-python has no 3.9 build for newer Ubuntu
           - python_version: "3.9"
+            os: ubuntu-24.04
             tesseract_robotics: false
           - python_version: "3.10"
+            os: ubuntu-latest
             tesseract_robotics: false
           - python_version: "3.11"
+            os: ubuntu-latest
             tesseract_robotics: false
           - python_version: "3.12"
+            os: ubuntu-latest
             tesseract_robotics: false
           - python_version: "3.13"
+            os: ubuntu-latest
             tesseract_robotics: false
           - python_version: "3.14"
+            os: ubuntu-latest
             tesseract_robotics: false
     steps:
     - uses: actions/checkout@v6
