@@ -818,3 +818,90 @@ def test_iter_invkin_list_seed():
     converged, q = rox.iterative_invkin(robot, rox.fwdkin(robot, theta), list(theta + 0.05), tol=1e-6)
     assert converged
     assert rox.fwdkin(robot, np.asarray(q[0]), _ignore_limits=True).isclose(rox.fwdkin(robot, theta), 1e-4)
+
+def _within_limits(robot, theta, tol=1e-6):
+    return np.all(theta >= robot.joint_lower_limit - tol) and np.all(theta <= robot.joint_upper_limit + tol)
+
+def _wrapped(theta):
+    return np.remainder(np.asarray(theta) + np.pi, 2*np.pi) - np.pi
+
+def test_invkin_last_joints_keeps_all_solutions():
+    # last_joints sorts the solutions by distance, and does not discard the other branches
+    rng = np.random.default_rng(3)
+    for robot, invkin_func in ((abb_irb6640_180_255_robot(), rox.robot6_sphericalwrist_invkin),
+                               (puma260b_robot(), rox.robot6_sphericalwrist_invkin),
+                               (ur5e_robot(), rox.ur_invkin)):
+        for _ in range(50):
+            theta = rng.uniform(robot.joint_lower_limit*0.9, robot.joint_upper_limit*0.9)
+            pose = rox.fwdkin(robot, theta)
+            sols = invkin_func(robot, pose)
+            sols_last = invkin_func(robot, pose, theta)
+            assert len(sols_last) == len(sols)
+            # The same configurations, up to multiples of 2*pi
+            for s1 in sols:
+                assert any(np.allclose(_wrapped(s1 - s2), 0, atol=1e-6) for s2 in sols_last)
+            np.testing.assert_allclose(sols_last[0], theta, atol=1e-6)
+            dist = [np.linalg.norm(s - theta) for s in sols_last]
+            assert dist == sorted(dist)
+
+def test_invkin_solution_at_joint_limit():
+    # A solution exactly at a joint limit, or within the tolerance outside it, is kept and moved onto the limit
+    robot = abb_irb6640_180_255_robot()
+    for offset in (0.0, 1e-9, -1e-9):
+        theta = np.array([0.3, 0.2, -0.5, 2.5, 0.6, 3.0])
+        theta[4] = robot.joint_upper_limit[4] + offset
+        sols = rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta, _ignore_limits=True))
+        assert any(np.allclose(s, np.minimum(theta, robot.joint_upper_limit), atol=1e-6) for s in sols)
+        for s in sols:
+            assert _within_limits(robot, s, tol=0)
+    # A solution clearly outside the limits is rejected
+    theta[4] = robot.joint_upper_limit[4] + 1e-3
+    sols = rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta, _ignore_limits=True))
+    assert not any(np.allclose(s[4], theta[4], atol=1e-6) for s in sols)
+
+def test_invkin_wraps_toward_limit_center():
+    # Joint 1 of the Puma 260 has limits [-5, 313] degrees: solutions must be wrapped into them
+    robot = puma260b_robot()
+    rng = np.random.default_rng(4)
+    for _ in range(100):
+        theta = rng.uniform(robot.joint_lower_limit, robot.joint_upper_limit)
+        sols = rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta))
+        assert any(rox.fwdkin(robot, s) == rox.fwdkin(robot, theta) for s in sols)
+        for s in sols:
+            assert _within_limits(robot, s)
+            center = 0.5*(robot.joint_lower_limit + robot.joint_upper_limit)
+            assert np.all(np.abs(s - center) <= np.pi + 1e-9)
+
+def test_invkin_no_limits_wraps_toward_zero():
+    robot = abb_irb6640_180_255_robot()
+    robot.joint_lower_limit = None
+    robot.joint_upper_limit = None
+    theta = np.array([0.3, 0.2, -0.5, 2.5, 0.6, 3.0])
+    sols = rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta))
+    assert len(sols) > 0
+    for s in sols:
+        assert np.all(np.abs(s) <= np.pi)
+
+def test_ur_invkin_joint5_limits():
+    # Joint 5 was not checked against its limits
+    robot = ur5e_robot()
+    robot.joint_lower_limit[4] = -np.pi/2
+    robot.joint_upper_limit[4] = np.pi/2
+    rng = np.random.default_rng(5)
+    for _ in range(100):
+        theta = rng.uniform(robot.joint_lower_limit*0.9, robot.joint_upper_limit*0.9)
+        sols = rox.ur_invkin(robot, rox.fwdkin(robot, theta))
+        assert any(rox.fwdkin(robot, s) == rox.fwdkin(robot, theta) for s in sols)
+        for s in sols:
+            assert _within_limits(robot, s)
+
+def test_equivalent_configurations_limit_tolerance():
+    robot = abb_irb6640_180_255_robot()
+    # Joint 6 has limits of +-360 degrees. Shifting it by 2*pi lands just past the upper limit, within tolerance
+    theta = np.array([0.1, 0.2, -0.3, 0.4, 0.5, 1e-9])
+    equiv = rox.equivalent_configurations(robot, [theta])
+    assert len(equiv) == 2
+    j6 = sorted(e[5] for e in equiv)
+    np.testing.assert_allclose(j6, [-2*np.pi + 1e-9, 2*np.pi])
+    for e in equiv:
+        assert _within_limits(robot, e, tol=0)
