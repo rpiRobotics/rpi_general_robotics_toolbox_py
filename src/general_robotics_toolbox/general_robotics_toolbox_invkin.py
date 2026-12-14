@@ -116,12 +116,26 @@ class normalize_joints(object):
         return [theta_normed[i] for i in list(np.argsort(theta_dist))]
         
   
+def _is_parallel_offset(p, p_along_axis):
+    # True if p equals its component along the joint axis, up to rounding
+    return np.linalg.norm(p - p_along_axis) <= 1e-9 * max(1.0, np.linalg.norm(p))
+
+def _sort_by_last_joints(theta_v, last_joints):
+    if last_joints is None or len(theta_v) == 0:
+        return theta_v
+    theta_dist = np.linalg.norm(np.subtract(theta_v,last_joints), axis=1)
+    return [theta_v[i] for i in list(np.argsort(theta_dist))]
+
 def robot6_sphericalwrist_invkin(robot, desired_pose, last_joints = None):
     """
     Inverse kinematics for six axis articulated industrial robots
     with spherical wrists. Also referred to as "OPW" robots. Examples include Puma 260, ABB IRB6640, 
     Staubli TX40, etc. Note that this is not for Universal Robot 
     wrist configurations.
+
+    H and P must be in the robot's canonical frame: joint 1 rotates about the z axis, and joints 2 and 3 are
+    parallel to the y axis at the zero configuration. Use ``T_base`` to place the robot in the world instead of
+    rotating H and P.
     
     :type    robot: general_robotics_toolbox.Robot
     :param   robot: The robot object representing the geometry of the robot
@@ -143,20 +157,21 @@ def robot6_sphericalwrist_invkin(robot, desired_pose, last_joints = None):
     p0T = desired_pose2.p
     
     H = robot.H
-    P = robot.P
+    # Copy P: the spherical wrist correction below must not change the caller's robot
+    P = np.array(robot.P, dtype=np.float64)
     
     theta_v = []
     
     #Correct for spherical joint position vectors
     if not np.all(P[:,4] == 0):
         P4_d = P[:,4].dot(H[:,3])
-        assert np.all(P[:,4] - P4_d*H[:,3] == 0)
+        assert _is_parallel_offset(P[:,4], P4_d*H[:,3]), "Robot does not have a spherical wrist"
         P[:,3] += P[:,4]
         P[:,4] = np.zeros(3)
             
     if not np.all(P[:,5] == 0):
         P5_d = P[:,5].dot(H[:,5])
-        assert np.all(P[:,5] - P5_d*H[:,5] == 0)
+        assert _is_parallel_offset(P[:,5], P5_d*H[:,5]), "Robot does not have a spherical wrist"
         P[:,6] += P[:,5]
         P[:,5] = np.zeros(3)       
     
@@ -220,11 +235,7 @@ def robot6_sphericalwrist_invkin(robot, desired_pose, last_joints = None):
                 q6 = q6[0]
                 
                 theta_v.append(np.array([q1, q2, q3, q4, q5, q6]))                        
-    if last_joints is not None:
-        theta_dist = np.linalg.norm(np.subtract(theta_v,last_joints), axis=1)
-        return [theta_v[i] for i in list(np.argsort(theta_dist))]
-    else:
-        return theta_v
+    return _sort_by_last_joints(theta_v, last_joints)
 
 def ur_invkin(robot, desired_pose, last_joints = None):
     """
@@ -319,11 +330,7 @@ def ur_invkin(robot, desired_pose, last_joints = None):
                 
                 theta_v.append(np.array([q1, q2, q3, q4, q5, q6]))   
 
-    if last_joints is not None:
-        theta_dist = np.linalg.norm(np.subtract(theta_v,last_joints), axis=1)
-        return [theta_v[i] for i in list(np.argsort(theta_dist))]
-    else:
-        return theta_v
+    return _sort_by_last_joints(theta_v, last_joints)
 
 
 
@@ -379,16 +386,13 @@ def equivalent_configurations(robot, theta_v, last_joints = None):
     theta_ret =[]
 
     for eq_theta in equiv_theta:
-        for theta1 in theta_v:
-            if np.allclose(theta1, eq_theta):
-                continue
+        if any(np.allclose(theta1, eq_theta) for theta1 in theta_v):
+            continue
+        if any(np.allclose(theta1, eq_theta) for theta1 in theta_ret):
+            continue
         theta_ret.append(eq_theta)
     
-    if last_joints is not None:
-        theta_dist = np.linalg.norm(np.subtract(theta_ret,last_joints), axis=1)
-        return [theta_ret[i] for i in list(np.argsort(theta_dist))]
-    else:
-        return theta_ret
+    return _sort_by_last_joints(theta_ret, last_joints)
 
 def iterative_invkin(robot, desired_pose, q_current, max_steps = 200, Kp = 0.3*np.eye(3), KR = 0.3*np.eye(3), tol = 1e-4): # inverse kinematics that uses Least Square solver
     
@@ -422,7 +426,7 @@ def iterative_invkin(robot, desired_pose, q_current, max_steps = 200, Kp = 0.3*n
     R_d = desired_pose.R
     p_d = desired_pose.p
     
-    d_q = q_current
+    d_q = np.array(q_current, dtype=np.float64)
 
     num_joints = len(robot.joint_type)
 

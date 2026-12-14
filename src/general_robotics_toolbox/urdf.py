@@ -123,16 +123,23 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     i = 0
     
     R=np.identity(3)
+    # Pose of the current URDF link frame relative to the frame of the current rox link, following the ROS (KDL)
+    # convention: the frame of rox link i is the URDF frame of the child link of moving joint i, and rox link 0 is the
+    # root link. Links joined by fixed joints are merged into one rox link.
+    R_link = np.identity(3)
+    p_link = np.zeros((3,))
     
     for c in chain:
         j = urdf_robot.joint_map[c]
+        # Add the parent link inertia before applying the joint origin, while R_link and p_link are the parent link frame
+        M[i] = _append_inertia(M[i], _convert_inertial(urdf_robot.link_map[j.parent].inertial,R_link,p_link))
         if j.origin is not None:
             if j.origin.xyz is not None:
                 P[:,i] += np.matmul(R,j.origin.xyz)
+                p_link = p_link + np.matmul(R_link,j.origin.xyz)
             if j.origin.rpy is not None:
                 R = np.matmul(R,_rpy_to_rot(j.origin.rpy))
-        if urdf_robot.link_map[j.child].inertial is not None:
-            M[i] = _append_inertia(M[i], _convert_inertial(urdf_robot.link_map[j.parent].inertial,R))
+                R_link = np.matmul(R_link,_rpy_to_rot(j.origin.rpy))
         if j.joint_type == 'fixed':
             pass            
         elif j.joint_type == 'revolute' or j.joint_type == 'prismatic':            
@@ -144,11 +151,13 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
                 joint_vel_limit[i] = j.limit.velocity
                 joint_effort_limit[i] = j.limit.effort
             joint_names[i] = j.name
-            i += 1            
+            i += 1
+            R_link = np.identity(3)
+            p_link = np.zeros((3,))
         else:        
             assert False, "Only revolute, prismatic, fixed, and floating joints supported"
     
-    M[-1] = _append_inertia(M[-1],_convert_inertial(urdf_robot.link_map[j.child].inertial,R))
+    M[-1] = _append_inertia(M[-1],_convert_inertial(urdf_robot.link_map[j.child].inertial,R_link,p_link))
 
     if None in joint_lower_limit or None in joint_upper_limit:
         joint_lower_limit = None
@@ -162,7 +171,7 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     else:
         joint_vel_limit = np.array(joint_vel_limit)
         
-    if np.allclose(np.zeros((3,3)), R, atol=1e-5):
+    if np.allclose(np.eye(3), R, atol=1e-5):
         R_tool = None
         p_tool = None
     else:
@@ -171,6 +180,8 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     
     if any([True for m1 in M if m1 is None]):
         M = None
+    else:
+        M = [_inertia_to_matrix(m1) for m1 in M]
     
     robot = rox.Robot(H, P, joint_type, joint_lower_limit, joint_upper_limit, \
                         joint_vel_limit, R_tool=R_tool, p_tool=p_tool, \
@@ -183,7 +194,13 @@ def _robot_from_urdf_robot(urdf_robot, root_link = None, tip_link = None):
     
     return robot
 
-def _convert_inertial(urdf_inertial, R):
+def _convert_inertial(urdf_inertial, R, p_link):
+    """
+    Convert a URDF inertial to (mass, center of mass, inertia tensor about the center of mass), with the center of
+    mass and the tensor axes in the rox link frame, as in geometry_msgs/Inertia. R and p_link are the orientation and
+    position of the URDF link frame that holds the inertial, relative to the rox link frame. They are identity and
+    zero unless the link is merged in through fixed joints.
+    """
     if urdf_inertial is None:
         return None
 
@@ -204,28 +221,45 @@ def _convert_inertial(urdf_inertial, R):
     I = np.zeros((3,3))
     if (urdf_inertial.inertia is not None):
         inr = urdf_inertial.inertia
-        I = np.matrix([[inr.ixx, inr.ixy, inr.ixz],
+        I = np.array([[inr.ixx, inr.ixy, inr.ixz],
                       [inr.ixy, inr.iyy, inr.iyz],
                       [inr.ixz, inr.iyz, inr.izz]])
 
-    # Rotate inertia matrix
-    I = np.matmul(np.matmul(R_com,I),R_com.transpose())
-    # Translate inertia matrix (parallel axis theorem)
-    I += m * np.inner(p_com,p_com) * np.eye(3) - m * np.outer(p_com,p_com)
+    # Rotate inertia matrix from the inertial frame to the rox link frame
+    R_I = np.matmul(R, R_com)
+    I = np.matmul(np.matmul(R_I,I),R_I.transpose())
+    # Center of mass in the rox link frame
+    p_com = np.matmul(R, p_com) + p_link
 
-    M = np.block([[I, m*rox.hat(p_com)],
-                  [-m*rox.hat(p_com), m*np.eye(3)]])
-
-    return M
+    return m, p_com, I
 
 
 
 def _append_inertia(old_inertia,new_inertia):
+    """Combine two (mass, center of mass, inertia about center of mass) inertias into one rigid body"""
     if (new_inertia is None):
         return old_inertia
     if (old_inertia is None):
         return new_inertia
-    return np.add(old_inertia, new_inertia)
+    m1, c1, I1 = old_inertia
+    m2, c2, I2 = new_inertia
+    m = m1 + m2
+    c = (m1*c1 + m2*c2) / m
+    # Move each inertia to the combined center of mass (parallel axis theorem)
+    I = np.array(I1, dtype=np.float64) + np.array(I2, dtype=np.float64)
+    for mk, ck in ((m1, c1), (m2, c2)):
+        d = ck - c
+        I += mk * (np.inner(d,d) * np.eye(3) - np.outer(d,d))
+    return m, c, I
+
+def _inertia_to_matrix(inertia):
+    """
+    Pack (mass, center of mass, inertia about center of mass) into the 6 x 6 Robot.M format:
+    [[I_com, m*hat(com)], [-m*hat(com), m*eye(3)]]
+    """
+    m, p_com, I = inertia
+    return np.block([[I, m*rox.hat(p_com)],
+                     [-m*rox.hat(p_com), m*np.eye(3)]])
 
 
 

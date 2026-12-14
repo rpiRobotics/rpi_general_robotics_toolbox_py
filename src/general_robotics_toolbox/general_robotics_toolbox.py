@@ -107,17 +107,18 @@ def R2rot(R):
     
     #Avoid numerical singularity
     if sin_theta < 1e-6:
-               
+
         if (cos_theta > 0):
-            return [0,0,1], 0
+            return np.array([0.,0.,1.]), 0
         else:
+            # At theta = pi, B = (R + I)/2 = k*k^T. Take the column of B with the largest diagonal entry: its
+            # diagonal gives the magnitude of that component of k, and the off-diagonal entries give the other
+            # components with the correct signs. Taking the square root of every diagonal entry is not robust,
+            # because rounding noise on a zero entry gives a small nonzero component with a random sign.
             B = (1.0/2.0) *(R + np.eye(3))
-            k = np.sqrt([B[0,0], B[1,1], B[2,2]])
-            if np.abs(k[0]) > 1e-6:
-                k[1] = k[1] * np.sign(B[0,1] / k[0])
-                k[2] = k[2] * np.sign(B[0,2] / k[0])
-            elif np.abs(k[1]) > 1e-6:
-                k[2] = k[2] * np.sign(B[0,2] / k[1])
+            i = int(np.argmax(np.diag(B)))
+            k = B[:,i] / np.sqrt(B[i,i])
+            k = k / np.linalg.norm(k)
             return k, np.pi
     
     k = invhat(R1)/(2.0*sin_theta)    
@@ -208,10 +209,14 @@ def q2rot(q):
     :rtype:  (numpy.array, number)
     :return: the 3x1 rotation vector and theta    
     """
-    theta = 2 * np.arccos(q[0])
-    if np.abs(theta) < 1e-6:
+    # Use atan2 instead of arccos(q[0]): rounding can make q[0] of a unit quaternion slightly larger than 1, and arccos
+    # of that is NaN. This also handles q[0] = -1 (theta = 2*pi), which is the identity rotation.
+    qv = np.asarray(q[1:4], dtype=np.float64)
+    qv_norm = np.linalg.norm(qv)
+    theta = 2 * np.arctan2(qv_norm, q[0])
+    if theta < 1e-6 or theta > 2*np.pi - 1e-6:
         return np.array([0,0,1]), 0.0
-    k = q[1:4]/np.sin(theta/2.0)
+    k = qv/qv_norm
     return k, theta
 
 def rot2q(k, theta):
@@ -344,7 +349,10 @@ class Robot(object):
     :attribute joint_upper_limit: A list of N numbers containing the joint upper limits. Optional
     :attribute joint_vel_limit: A list of N numbers containing the joint velocity limits. Optional
     :attribute joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
-    :attribute M: A list of N, 6 x 6 spatial inertia matrices for the links. Optional
+    :attribute M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
+                Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
+                mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
+                where p_com is the center of mass in the link frame. Optional
     :attribute R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
     :attribute p_tool: A 3 x 1 vector for the tool frame. Optional
     :attribute joint_names: A list of N strings containing the names of the joints if loaded from URDF. Optional
@@ -377,7 +385,10 @@ class Robot(object):
         :type  joint_acc_limit: list or numpy.array
         :param joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
         :type  M: list of numpy.array
-        :param M: A list of N, 6 x 6 spatial inertia matrices for the links. Optional
+        :param M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
+                  Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
+                  mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
+                  where p_com is the center of mass in the link frame. Optional
         :type  R_tool: numpy.array
         :param R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
         :type  p_tool: numpy.array
@@ -496,7 +507,7 @@ class Transform(object):
         return np.all(np.isclose(self.R, other.R, 1e-6)) \
             and np.all(np.isclose(self.p, other.p, 1e-6))
             
-    def __neq__(self, other):
+    def __ne__(self, other):
         return not self.__eq__(other)
     
     def inv(self):
@@ -659,11 +670,13 @@ def subproblem0(p, q, k):
     :return: theta angle as scalar in radians
     """
     
-    eps = np.finfo(np.float64).eps    
-    assert (np.dot(k,p) < eps) and (np.dot(k,q) < eps), \
-           "k must be perpendicular to p and q"
-    
     norm = np.linalg.norm
+
+    # Relative tolerance: the components along k of vectors projected onto the plane perpendicular to k are rounding
+    # noise, not exactly zero. The check must also catch negative components.
+    tol = 1e-6
+    assert (np.abs(np.dot(k,p)) <= tol*norm(k)*norm(p)) and (np.abs(np.dot(k,q)) <= tol*norm(k)*norm(q)), \
+           "k must be perpendicular to p and q"
     
     ep = p / norm(p)
     eq = q / norm(q)
@@ -702,10 +715,26 @@ def subproblem1(p, q, k):
     
     pp = np.subtract(p,np.dot(p, k)*k)
     qp = np.subtract(q,np.dot(q, k)*k)
-    
-    epp = np.divide(pp, norm(pp))    
+
+    # If p or q is parallel to k, rotation about k does not move it, and theta is not determined
+    parallel_tol = np.sqrt(eps)*max(norm(p), norm(q))
+    pp_parallel = norm(pp) <= parallel_tol
+    qp_parallel = norm(qp) <= parallel_tol
+    if pp_parallel or qp_parallel:
+        if pp_parallel != qp_parallel:
+            warnings.warn("No solution - only one of p and q is parallel to k")
+        return 0.0
+
+    epp = np.divide(pp, norm(pp))
     eqp = np.divide(qp, norm(qp))
-    
+
+    # Project again: when p or q is nearly parallel to k, rounding leaves a component along k that normalization
+    # magnifies
+    epp = epp - np.dot(epp, k)*k
+    eqp = eqp - np.dot(eqp, k)*k
+    epp = np.divide(epp, norm(epp))
+    eqp = np.divide(eqp, norm(eqp))
+
     theta = subproblem0(epp, eqp, k)
     
     if (np.abs(norm(p) - norm(q)) > norm(p)*1e-2):
@@ -850,7 +879,7 @@ def subproblem4(p, q, k, d):
     
     d = c / np.linalg.norm([a,b])
     
-    if d > 1:
+    if np.abs(d) > 1:
         return []
     
     psi = np.arcsin(d)

@@ -651,3 +651,170 @@ def ur5e_robot():
     R_tool=rox.rot(ex, np.pi/2.)
     
     return rox.Robot(H, P, joint_type, joint_min, joint_max, R_tool=R_tool, p_tool=p_tool) 
+
+def test_R2rot_pi_axis_with_zero_component():
+    # At theta = pi, a zero axis component must not give a small nonzero component with a random sign
+    for k in ([0,1,1], [0,1,-1], [1,0,-1], [1,-1,0], [0,-1,-3], [1,0,0], [0,0,1]):
+        k = np.array(k, dtype=np.float64)/np.linalg.norm(k)
+        R = rox.rot(k, np.pi)
+        k2, theta2 = rox.R2rot(R)
+        assert isinstance(k2, np.ndarray)
+        np.testing.assert_allclose(theta2, np.pi)
+        np.testing.assert_allclose(np.abs(np.dot(k, k2)), 1.0, atol=1e-12)
+        np.testing.assert_allclose(rox.rot(k2, theta2), R, atol=1e-12)
+
+def test_R2rot_pi_random():
+    rng = np.random.default_rng(0)
+    for _ in range(1000):
+        k = rng.normal(size=3)
+        k /= np.linalg.norm(k)
+        R = rox.rot(k, np.pi)
+        k2, theta2 = rox.R2rot(R)
+        np.testing.assert_allclose(rox.rot(k2, theta2), R, atol=1e-9)
+
+def test_R2rot_identity():
+    k, theta = rox.R2rot(np.eye(3))
+    assert isinstance(k, np.ndarray)
+    np.testing.assert_allclose(k, [0,0,1])
+    assert theta == 0
+
+def test_q2rot_edge_cases():
+    # Rounding can make q[0] slightly larger than 1
+    k, theta = rox.q2rot(np.array([1.0 + 2e-16, 0, 0, 0]))
+    assert not np.any(np.isnan(k)) and not np.isnan(theta)
+    np.testing.assert_allclose(rox.rot(k, theta), np.eye(3), atol=1e-12)
+
+    # q and -q are the same rotation; [-1,0,0,0] is the identity
+    k, theta = rox.q2rot(np.array([-1.0, 0, 0, 0]))
+    np.testing.assert_allclose(np.linalg.norm(k), 1.0)
+    np.testing.assert_allclose(rox.rot(k, theta), np.eye(3), atol=1e-12)
+
+    rng = np.random.default_rng(0)
+    for _ in range(1000):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        k, theta = rox.q2rot(q)
+        np.testing.assert_allclose(np.linalg.norm(k), 1.0)
+        np.testing.assert_allclose(rox.rot(k, theta), rox.q2R(q), atol=1e-9)
+
+def test_subproblem0_tolerance():
+    k = np.array([0., 0., 1.])
+    # Rounding noise in either direction along k is accepted
+    for noise in (1e-14, -1e-14):
+        theta = rox.subproblem0(np.array([1., 0., noise]), np.array([0., 1., -noise]), k)
+        np.testing.assert_allclose(theta, np.pi/2)
+    # Vectors that are clearly not perpendicular to k are rejected, including negative components
+    with pytest.raises(AssertionError):
+        rox.subproblem0(np.array([1., 0., 0.1]), np.array([0., 1., 0.]), k)
+    with pytest.raises(AssertionError):
+        rox.subproblem0(np.array([1., 0., 0.]), np.array([0., 1., -0.1]), k)
+
+def test_subproblem1_random():
+    # Valid inputs used to raise "k must be perpendicular to p and q" about 10% of the time
+    rng = np.random.default_rng(0)
+    for i in range(5000):
+        k = rng.normal(size=3)
+        k /= np.linalg.norm(k)
+        p = rng.normal(size=3) * [1, 100, 1000][i % 3]
+        theta = rng.uniform(-np.pi, np.pi)
+        q = rox.rot(k, theta).dot(p)
+        theta2 = rox.subproblem1(p, q, k)
+        np.testing.assert_allclose(rox.rot(k, theta2).dot(p), q, atol=1e-9*np.linalg.norm(p))
+
+def test_subproblem1_nearly_parallel_to_k():
+    # Normalizing the small projection of p magnifies the rounding left along k
+    rng = np.random.default_rng(2)
+    for _ in range(1000):
+        k = rng.normal(size=3)
+        k /= np.linalg.norm(k)
+        perp = np.cross(k, rng.normal(size=3))
+        perp /= np.linalg.norm(perp)
+        p = k + 1e-5*perp
+        theta = rng.uniform(-np.pi, np.pi)
+        q = rox.rot(k, theta).dot(p)
+        theta2 = rox.subproblem1(p, q, k)
+        np.testing.assert_allclose(np.cos(theta2 - theta), 1.0, atol=1e-6)
+
+def test_subproblem1_parallel_to_k():
+    k = np.array([0., 0., 1.])
+    # Any angle works when p and q are both along k
+    theta = rox.subproblem1(np.array([0., 0., 2.]), np.array([0., 0., 2. + 1e-6]), k)
+    assert theta == 0.0
+    with pytest.warns(UserWarning):
+        theta = rox.subproblem1(np.array([0., 0., 1.]), np.array([1., 0., 0.]), k)
+    assert not np.isnan(theta)
+
+def test_subproblem2_random():
+    rng = np.random.default_rng(1)
+    for _ in range(2000):
+        k1 = rng.normal(size=3)
+        k1 /= np.linalg.norm(k1)
+        k2 = rng.normal(size=3)
+        k2 /= np.linalg.norm(k2)
+        p = rng.normal(size=3)
+        theta1, theta2 = rng.uniform(-np.pi, np.pi, 2)
+        q = rox.rot(k1, theta1).dot(rox.rot(k2, theta2)).dot(p)
+        sols = rox.subproblem2(p, q, k1, k2)
+        assert any(np.allclose(rox.rot(k1, a).dot(rox.rot(k2, b)).dot(p), q, atol=1e-6) for a, b in sols)
+
+def test_subproblem4_no_solution():
+    p = np.array([1., 0., 0.])
+    q = np.array([0., 1., 0.])
+    k = np.array([0., 0., 1.])
+    # d out of range on either side has no solution, not NaN
+    assert rox.subproblem4(p, q, k, 5.) == []
+    assert rox.subproblem4(p, q, k, -5.) == []
+
+def test_transform_ne():
+    T1 = rox.random_transform()
+    T2 = rox.Transform(T1.R, T1.p + 1.0)
+    assert not (T1 != T1)
+    assert T1 != T2
+
+def test_invkin_unreachable_with_last_joints():
+    # An unreachable pose returns no solutions, also when last_joints is given
+    T = rox.Transform(np.eye(3), [100., 0., 0.])
+    for robot, invkin_func in ((abb_irb6640_180_255_robot(), rox.robot6_sphericalwrist_invkin),
+                               (ur5e_robot(), rox.ur_invkin)):
+        assert invkin_func(robot, T) == []
+        assert invkin_func(robot, T, np.zeros(6)) == []
+
+def test_robot6_sphericalwrist_invkin_does_not_modify_robot():
+    robot = abb_irb6640_180_255_robot()
+    assert not np.all(robot.P[:,4] == 0)
+    P = robot.P.copy()
+    theta = np.array([0.1, 0.2, -0.3, 0.4, 0.5, 0.6])
+    rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta))
+    np.testing.assert_array_equal(robot.P, P)
+
+def test_robot6_sphericalwrist_invkin_wrist_offset_rounding():
+    # Wrist offsets that are along the wrist axes except for rounding noise are accepted
+    robot = abb_irb6640_180_255_robot()
+    robot.P[:,4] += [0., 1e-15, -1e-15]
+    robot.P[:,5] += [0., -1e-15, 1e-15]
+    _test_invkin_configuration(robot, rox.robot6_sphericalwrist_invkin, np.array([0.1, 0.2, -0.3, 0.4, 0.5, 0.6]))
+
+    # Offsets that are not along the wrist axes are rejected
+    robot = abb_irb6640_180_255_robot()
+    robot.P[:,4] += [0., 0.01, 0.]
+    with pytest.raises(AssertionError):
+        rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, np.zeros(6)))
+
+def test_equivalent_configurations_no_duplicates():
+    robot = puma260b_robot()
+    theta = np.deg2rad([0.,0.,-90.,0.,30.,-190.])
+    theta2 = rox.robot6_sphericalwrist_invkin(robot, rox.fwdkin(robot, theta))
+    # Passing the IK solutions twice must not return any of them, or the same configuration twice
+    theta3 = rox.equivalent_configurations(robot, theta2 + theta2)
+    assert len(theta3) == 12
+    for i, t1 in enumerate(theta3):
+        assert not any(np.allclose(t1, t2) for t2 in theta2)
+        assert not any(np.allclose(t1, t2) for t2 in theta3[i+1:])
+    assert rox.equivalent_configurations(robot, [], np.zeros(6)) == []
+
+def test_iter_invkin_list_seed():
+    robot = abb_irb6640_180_255_robot()
+    theta = np.array([0.1, 0.2, -0.3, 0.4, 0.5, 0.6])
+    converged, q = rox.iterative_invkin(robot, rox.fwdkin(robot, theta), list(theta + 0.05), tol=1e-6)
+    assert converged
+    assert rox.fwdkin(robot, np.asarray(q[0]), _ignore_limits=True).isclose(rox.fwdkin(robot, theta), 1e-4)
