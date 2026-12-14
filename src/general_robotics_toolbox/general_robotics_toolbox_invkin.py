@@ -36,14 +36,32 @@ ex = np.array([1,0,0])
 ey = np.array([0,1,0])
 ez = np.array([0,0,1])
 
+# Tolerance for joint limit checks, in radians or meters. Solutions within this tolerance outside a limit are moved
+# onto the limit. This matches the default tolerance tesseract uses for joint limits.
+_joint_limit_tol = 1e-6
+
+def _is_revolute(robot, joint):
+    return robot.joint_type[joint] in (0, 2)
+
+def _wrap_to_pi(theta, center = 0.0):
+    # Wrap theta into [center - pi, center + pi)
+    return float(np.remainder(theta - center + np.pi, 2*np.pi) - np.pi + center)
+
 class normalize_joints(object):
     
     """
     Internal use to help with joint limits, multiple revolutions,
-    and last joint angles
+    and last joint angles.
+
+    Each revolute joint is wrapped into the 2*pi range centered on the middle of its joint limits (or on zero if
+    the robot has no limits), and a joint within a small tolerance outside a limit is moved onto the limit. If
+    last_joints is given, each revolute joint is then moved by the multiple of 2*pi that brings it closest to
+    last_joints while staying within the limits. Every solution within the limits is kept: IK functions sort the
+    solutions by distance to last_joints instead of discarding the farther ones.
     """
     
     def __init__(self, robot, last_joints, _ignore_limits = False):
+        self._robot = robot
         self._lower_limit = robot.joint_lower_limit
         self._upper_limit = robot.joint_upper_limit
         self._check_limits = self._lower_limit is not None \
@@ -51,37 +69,47 @@ class normalize_joints(object):
                   
         self._last_joints = last_joints
         self._use_last_joints = last_joints is not None
+
+    def _within_limits(self, joint, theta):
+        l = self._lower_limit[joint]
+        u = self._upper_limit[joint]
+        return (l - _joint_limit_tol) <= theta <= (u + _joint_limit_tol)
+
+    def _clamp(self, joint, theta):
+        return float(np.clip(theta, self._lower_limit[joint], self._upper_limit[joint]))
             
     def normalize(self, joint, theta):
+        theta = float(theta)
+        if not np.isfinite(theta):
+            return None
+
+        revolute = _is_revolute(self._robot, joint)
+
+        if revolute:
+            if self._check_limits:
+                center = 0.5*(self._lower_limit[joint] + self._upper_limit[joint])
+            else:
+                center = 0.0
+            theta = _wrap_to_pi(theta, center)
+
         if self._check_limits:
-            l = self._lower_limit[joint]
-            u = self._upper_limit[joint]
-            
-            if not (l < theta and theta < u ):
-                a = 2*np.pi*np.array([-1,1])
-                b = a + theta
-                c = np.argwhere(np.logical_and(l < b,  b < u))
-                if len(c) == 0:
-                    return None                
-                theta += (a[c[0]]).item()
+            if not self._within_limits(joint, theta):
+                return None
+            theta = self._clamp(joint, theta)
         
-        if self._use_last_joints:
-            diff = self._last_joints[joint] - theta                               
-            n_diff = np.floor_divide(diff, 2*np.pi)
-            r_diff = np.remainder(diff, 2*np.pi)
-            if (r_diff > np.pi): 
-                n_diff+=1
-            if np.abs(n_diff) > 0:
+        if self._use_last_joints and revolute:
+            n_diff = int(np.round((self._last_joints[joint] - theta) / (2*np.pi)))
+            # Try the shift closest to last_joints first, then shifts back toward the current value
+            for n in range(n_diff, 0, -1 if n_diff > 0 else 1):
+                theta2 = theta + 2*np.pi*n
                 if not self._check_limits:
-                    theta += 2*np.pi*n_diff
-                else:                
-                    theta_v = theta + 2*np.pi*np.arange(n_diff, -np.sign(n_diff), - np.sign(n_diff))
-                    theta_ind = np.argwhere(np.logical_and(l < theta_v, theta_v < u))
-                    theta = theta_v[theta_ind[0]].item()
+                    theta = theta2
+                    break
+                if self._within_limits(joint, theta2):
+                    theta = self._clamp(joint, theta2)
+                    break
                 
         return theta
-                                                        
-                
     
     def __call__(self, joint, theta):
                         
@@ -97,23 +125,7 @@ class normalize_joints(object):
                 if not None in t3:
                     theta_normed.append(t3)                 
         
-        if (not self._use_last_joints) or len(theta_normed) < 2:
-            return theta_normed
-        
-        theta_last = np.array(np.take(self._last_joints, joint))
-        if len(theta_last.shape) == 0:
-            theta_dist = np.abs(np.subtract(theta_normed,theta_last))            
-        else:
-            theta_dist = np.linalg.norm(np.subtract(theta_normed,theta_last), axis=1)
-        
-        #Heuristic pruning of last_joints
-        theta_ret1 = [t for t in theta_normed if np.all(np.less(np.abs(t - theta_last), np.pi/2.0))]        
-        if len(theta_ret1) == 1:
-            return theta_ret1
-        if len(theta_ret1) == 0:
-            theta_ret1 = theta_normed
-        
-        return [theta_normed[i] for i in list(np.argsort(theta_dist))]
+        return theta_normed
         
   
 def _is_parallel_offset(p, p_along_axis):
@@ -289,6 +301,10 @@ def ur_invkin(robot, desired_pose, last_joints = None):
         Q24_Q5 = rox.subproblem2(p4, v4, H[:,3], H[:,4])
 
         for q24, q5 in Q24_Q5:
+            q5 = normalize(4, [q5])
+            if len(q5) == 0:
+                continue
+            q5 = q5[0]
             R04 = np.matmul(rox.rot(H[:,0],q1),rox.rot(H[:,3],q24))
             
             p23p = p04 - P[:,0] - np.matmul(R01,P[:,1]) - np.matmul(R04,P[:,4])
@@ -351,37 +367,33 @@ def equivalent_configurations(robot, theta_v, last_joints = None):
              joint offsets within joint limits.    
     """
     
+    if robot.joint_lower_limit is None or robot.joint_upper_limit is None:
+        return []
+
+    lower = np.asarray(robot.joint_lower_limit, dtype=np.float64)
+    upper = np.asarray(robot.joint_upper_limit, dtype=np.float64)
+
     equiv_theta = []
     for theta1 in theta_v:
-        equiv_theta1 = []
-        upper_div, _ = np.divmod(robot.joint_upper_limit - theta1, 2*np.pi)
-        lower_div, _ = np.divmod(theta1 - robot.joint_lower_limit, 2*np.pi)
-
-        div_where = np.logical_or(upper_div > 0, lower_div > 0).nonzero()[0]
-
-        for ind in div_where.flatten():
+        configs = [np.array(theta1, dtype=np.float64)]
+        for ind in range(len(configs[0])):
             if robot.joint_type[ind] != 0:
                 # Only do this on revolute joints!
-                continue 
-            equiv_theta1_i = []
-            for j in range(int(upper_div[ind])):
-                for equiv_theta1_j in equiv_theta1:
-                    theta2 = equiv_theta1_j.copy()
-                    theta2[ind] += 2.0 * np.pi * (j+1)
-                    equiv_theta1_i.append(theta2)    
-                theta2 = theta1.copy()
-                theta2[ind] += 2.0 * np.pi * (j+1)
-                equiv_theta1_i.append(theta2)                        
-            for j in range(int(lower_div[ind])):
-                for equiv_theta1_j in equiv_theta1:
-                    theta2 = equiv_theta1_j.copy()
-                    theta2[ind] -= 2.0 * np.pi * (j+1)
-                    equiv_theta1_i.append(theta2)
-                theta2 = theta1.copy()
-                theta2[ind] -= 2.0 * np.pi * (j+1)
-                equiv_theta1_i.append(theta2)
-            equiv_theta1.extend(equiv_theta1_i)
-        equiv_theta.extend(equiv_theta1)
+                continue
+            new_configs = []
+            for config in configs:
+                # Every multiple of 2*pi that keeps the joint within its limits, up to the tolerance
+                k_min = int(np.ceil((lower[ind] - _joint_limit_tol - config[ind]) / (2*np.pi)))
+                k_max = int(np.floor((upper[ind] + _joint_limit_tol - config[ind]) / (2*np.pi)))
+                for k in range(k_min, k_max + 1):
+                    if k == 0:
+                        continue
+                    config2 = config.copy()
+                    # Move only the shifted joint onto its limit if it is within tolerance outside it
+                    config2[ind] = np.clip(config[ind] + 2*np.pi*k, lower[ind], upper[ind])
+                    new_configs.append(config2)
+            configs.extend(new_configs)
+        equiv_theta.extend(configs[1:])
 
     theta_ret =[]
 
