@@ -151,8 +151,13 @@ def test_urdf_inertia():
     np.testing.assert_allclose(p, [0.5/3, 0, 0])
     np.testing.assert_allclose(I, np.diag([0.011, 0.021 + 2*(0.1-0.5/3)**2 + (0.3-0.5/3)**2,
                                            0.031 + 2*(0.1-0.5/3)**2 + (0.3-0.5/3)**2]))
-    # link_2 is rotated 90 degrees about x. M is in the link_2 frame, so the rotation does not appear
-    np.testing.assert_allclose(robot.M[2], _expected_M(3.0, np.diag([0.04, 0.05, 0.06]), [0, 0, 0.2]), atol=1e-12)
+    # link_2 is rotated 90 degrees about x. M is in the base frame orientation at the zero configuration, like H and
+    # P: the link z axis is the base -y axis, so izz becomes the base iyy, and the COM is 0.2 along base -y
+    np.testing.assert_allclose(robot.M[2], _expected_M(3.0, np.diag([0.04, 0.06, 0.05]), [0, -0.2, 0]), atol=1e-12)
+    # In product of exponentials form, the link_2 COM at the zero configuration is P[:,0] + P[:,1] + p_com. In the
+    # URDF it is joint_2 at (0.5, 0, 0.5), plus 0.2 along the link_2 z axis, which is the base -y axis
+    p_com_2 = np.array([robot.M[2][2,4], robot.M[2][0,5], robot.M[2][1,3]]) / robot.M[2][3,3]
+    np.testing.assert_allclose(robot.P[:,0] + robot.P[:,1] + p_com_2, [0.5, -0.2, 0.5], atol=1e-12)
 
 _rotated_fixed_link_urdf = _inertia_urdf.replace(
     '<origin xyz="0.3 0 0" rpy="0 0 0"/>', '<origin xyz="0.3 0 0" rpy="0 0 1.5707963267948966"/>').replace(
@@ -161,14 +166,15 @@ _rotated_fixed_link_urdf = _inertia_urdf.replace(
     '<origin xyz="0 0 0" rpy="0 0 0"/>\n      <mass value="1.0"/>', '<origin xyz="0.1 0 0" rpy="0 0 0"/>\n      <mass value="1.0"/>')
 
 def test_urdf_inertia_rotated_fixed_link():
-    # A link merged through a rotated fixed joint is transformed into the frame of the moving link (link_1)
+    # A link merged through a rotated fixed joint is rotated into the base frame orientation
     from urdf_parser_py.urdf import URDF
     assert 'rpy="0 0 1.5707963267948966"' in _rotated_fixed_link_urdf
     urdf_robot = URDF.from_xml_string(_rotated_fixed_link_urdf)
     # The base link has no inertia, so give it one to get a full M list
     urdf_robot.link_map["base_link"].inertial = urdf_robot.link_map["link_2"].inertial
     robot = urdf._robot_from_urdf_robot(urdf_robot)
-    # link_1a is rotated 90 degrees about z and 0.3 along x: its x axis is link_1 y, and its COM is at (0.3, 0.1, 0)
+    # link_1a is rotated 90 degrees about z and 0.3 along x: its x axis is base y, and its COM is at (0.3, 0.1, 0)
+    # relative to joint_1
     np.testing.assert_allclose(robot.M[1], _expected_M(*_combined(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0],
                                                                  1.0, np.diag([0.002, 0.001, 0.003]), [0.3, 0.1, 0])),
                                atol=1e-12)
