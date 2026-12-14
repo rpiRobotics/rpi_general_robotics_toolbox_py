@@ -350,9 +350,10 @@ class Robot(object):
     :attribute joint_vel_limit: A list of N numbers containing the joint velocity limits. Optional
     :attribute joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
     :attribute M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
-                Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
-                mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
-                where p_com is the center of mass in the link frame. Optional
+                Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]], where I_com is the inertia tensor
+                about the link center of mass (as in geometry_msgs/Inertia) and p_com is the center of mass relative to the
+                link origin (joint i, or the base origin for the base link). Like H and P, both are expressed in the robot
+                base frame orientation at the zero configuration. Optional
     :attribute R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
     :attribute p_tool: A 3 x 1 vector for the tool frame. Optional
     :attribute joint_names: A list of N strings containing the names of the joints if loaded from URDF. Optional
@@ -386,9 +387,10 @@ class Robot(object):
         :param joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
         :type  M: list of numpy.array
         :param M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
-                  Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
-                  mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
-                  where p_com is the center of mass in the link frame. Optional
+                  Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]], where I_com is the inertia tensor
+                  about the link center of mass (as in geometry_msgs/Inertia) and p_com is the center of mass relative to the
+                  link origin (joint i, or the base origin for the base link). Like H and P, both are expressed in the robot
+                  base frame orientation at the zero configuration. Optional
         :type  R_tool: numpy.array
         :param R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
         :type  p_tool: numpy.array
