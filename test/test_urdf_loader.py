@@ -118,8 +118,18 @@ _inertia_urdf = """<?xml version="1.0"?>
 """
 
 def _expected_M(m, I, p):
-    I = np.array(I) + m*(np.dot(p,p)*np.eye(3) - np.outer(p,p))
-    return np.block([[I, m*rox.hat(p)], [-m*rox.hat(p), m*np.eye(3)]])
+    # Inertia tensor about the center of mass, as in geometry_msgs/Inertia
+    return np.block([[np.array(I), m*rox.hat(p)], [-m*rox.hat(p), m*np.eye(3)]])
+
+def _combined(m1, I1, p1, m2, I2, p2):
+    # Two point-separated bodies combined, inertia about the combined center of mass
+    m = m1 + m2
+    p = (m1*np.array(p1) + m2*np.array(p2))/m
+    I = np.array(I1, dtype=float) + np.array(I2, dtype=float)
+    for mk, pk in ((m1, p1), (m2, p2)):
+        d = np.array(pk) - p
+        I += mk*(np.dot(d,d)*np.eye(3) - np.outer(d,d))
+    return m, I, p
 
 def test_urdf_inertia():
     from urdf_parser_py.urdf import URDF
@@ -131,13 +141,37 @@ def test_urdf_inertia():
     np.testing.assert_allclose(robot.H, [[0, 0], [0, -1], [1, 0]], atol=1e-12)
     np.testing.assert_allclose(robot.P, [[0, 0.5, 0], [0, 0, 0], [0.5, 0, 0]], atol=1e-12)
     assert len(robot.M) == 3
-    # Base link inertia, about the base origin
+    # Base link inertia, about its center of mass
     np.testing.assert_allclose(robot.M[0], _expected_M(1.0, np.eye(3)*0.001, np.zeros(3)), atol=1e-12)
-    # link_1 and link_1a are merged through the fixed joint, about the joint_1 origin
-    np.testing.assert_allclose(robot.M[1], _expected_M(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0])
-                               + _expected_M(1.0, np.eye(3)*0.001, [0.3, 0, 0]), atol=1e-12)
-    # link_2 is rotated 90 degrees about x: its z axis is the base -y axis
-    np.testing.assert_allclose(robot.M[2], _expected_M(3.0, np.diag([0.04, 0.06, 0.05]), [0, -0.2, 0]), atol=1e-12)
+    # link_1 and link_1a are merged through the fixed joint, about their combined center of mass
+    np.testing.assert_allclose(robot.M[1], _expected_M(*_combined(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0],
+                                                                 1.0, np.eye(3)*0.001, [0.3, 0, 0])), atol=1e-12)
+    # Combined center of mass (2*0.1 + 1*0.3)/3, inertia shifted to it
+    m, I, p = _combined(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0], 1.0, np.eye(3)*0.001, [0.3, 0, 0])
+    np.testing.assert_allclose(p, [0.5/3, 0, 0])
+    np.testing.assert_allclose(I, np.diag([0.011, 0.021 + 2*(0.1-0.5/3)**2 + (0.3-0.5/3)**2,
+                                           0.031 + 2*(0.1-0.5/3)**2 + (0.3-0.5/3)**2]))
+    # link_2 is rotated 90 degrees about x. M is in the link_2 frame, so the rotation does not appear
+    np.testing.assert_allclose(robot.M[2], _expected_M(3.0, np.diag([0.04, 0.05, 0.06]), [0, 0, 0.2]), atol=1e-12)
+
+_rotated_fixed_link_urdf = _inertia_urdf.replace(
+    '<origin xyz="0.3 0 0" rpy="0 0 0"/>', '<origin xyz="0.3 0 0" rpy="0 0 1.5707963267948966"/>').replace(
+    '<inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>',
+    '<inertia ixx="0.001" ixy="0" ixz="0" iyy="0.002" iyz="0" izz="0.003"/>').replace(
+    '<origin xyz="0 0 0" rpy="0 0 0"/>\n      <mass value="1.0"/>', '<origin xyz="0.1 0 0" rpy="0 0 0"/>\n      <mass value="1.0"/>')
+
+def test_urdf_inertia_rotated_fixed_link():
+    # A link merged through a rotated fixed joint is transformed into the frame of the moving link (link_1)
+    from urdf_parser_py.urdf import URDF
+    assert 'rpy="0 0 1.5707963267948966"' in _rotated_fixed_link_urdf
+    urdf_robot = URDF.from_xml_string(_rotated_fixed_link_urdf)
+    # The base link has no inertia, so give it one to get a full M list
+    urdf_robot.link_map["base_link"].inertial = urdf_robot.link_map["link_2"].inertial
+    robot = urdf._robot_from_urdf_robot(urdf_robot)
+    # link_1a is rotated 90 degrees about z and 0.3 along x: its x axis is link_1 y, and its COM is at (0.3, 0.1, 0)
+    np.testing.assert_allclose(robot.M[1], _expected_M(*_combined(2.0, np.diag([0.01, 0.02, 0.03]), [0.1, 0, 0],
+                                                                 1.0, np.diag([0.002, 0.001, 0.003]), [0.3, 0.1, 0])),
+                               atol=1e-12)
 
 def test_urdf_no_tool_rotation():
     # Without a rotation at the end of the chain there is no tool transform

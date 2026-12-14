@@ -349,7 +349,10 @@ class Robot(object):
     :attribute joint_upper_limit: A list of N numbers containing the joint upper limits. Optional
     :attribute joint_vel_limit: A list of N numbers containing the joint velocity limits. Optional
     :attribute joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
-    :attribute M: A list of N, 6 x 6 spatial inertia matrices for the links. Optional
+    :attribute M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
+                Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
+                mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
+                where p_com is the center of mass in the link frame. Optional
     :attribute R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
     :attribute p_tool: A 3 x 1 vector for the tool frame. Optional
     :attribute joint_names: A list of N strings containing the names of the joints if loaded from URDF. Optional
@@ -382,7 +385,10 @@ class Robot(object):
         :type  joint_acc_limit: list or numpy.array
         :param joint_acc_limit: A list of N numbers containing the joint acceleration limits. Optional
         :type  M: list of numpy.array
-        :param M: A list of N, 6 x 6 spatial inertia matrices for the links. Optional
+        :param M: A list of N + 1, 6 x 6 spatial inertia matrices for the links, starting with the base link.
+                  Following the ROS geometry_msgs/Inertia convention, the inertia tensor is about the link center of
+                  mass, with axes along the link frame. Each matrix is [[I_com, m*hat(p_com)], [-m*hat(p_com), m*eye(3)]],
+                  where p_com is the center of mass in the link frame. Optional
         :type  R_tool: numpy.array
         :param R_tool: A 3 x 3 rotation matrix for the tool frame. Optional
         :type  p_tool: numpy.array
